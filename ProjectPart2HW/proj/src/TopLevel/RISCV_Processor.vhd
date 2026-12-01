@@ -62,6 +62,20 @@ architecture structure of RISCV_Processor is
     -- TODO: You may add any additional signals or components your implementation 
   --       requires below this comment
 
+  component reg
+    generic(N : integer := 32;
+            RESET_VALUE : integer := 0);
+    port(i_CLK        : in std_logic;     -- Clock input
+         i_RST        : in std_logic;     -- Reset input
+         i_WE         : in std_logic;     -- Write enable input
+         i_D          : in std_logic_vector(N-1 downto 0);     -- Data value input
+         o_Q          : out std_logic_vector(N-1 downto 0));   -- Data value output
+  end component;
+
+  signal s_HaltPendingD, s_HaltDoneD : std_logic;
+  signal s_FDValidD, s_DEValidD, s_FDValidWE : std_logic;
+  signal s_Rs1AddrD, s_Rs2AddrD : std_logic_vector(4 downto 0);
+
   component add_sub is
     generic(N : integer := 32); -- Generic of type integer for input/output data width. Default value is 32.
     port(i_A         : in std_logic_vector(N-1 downto 0);
@@ -170,21 +184,18 @@ end component;
   end component;
 
   component Data_Hazard_Detect is
-    port(
-        ID_rs1       : in std_logic_vector(4 downto 0);
-        ID_rs2       : in std_logic_vector(4 downto 0);
-        ID_Uses_rs1  : in std_logic;
-        ID_Uses_rs2  : in std_logic;
-
-        EX_rd        : in std_logic_vector(4 downto 0);
-        EX_RegWrite  : in std_logic;
-        MEM_rd       : in std_logic_vector(4 downto 0);
-        MEM_RegWrite : in std_logic;
-        WB_rd        : in std_logic_vector(4 downto 0);
-        WB_RegWrite  : in std_logic;
-
-        o_stall      : out std_logic
-    );
+  port(
+      ID_rs1, ID_rs2 : in STD_LOGIC_VECTOR(4 downto 0);
+      ID_Uses_rs1, ID_Uses_rs2 : in STD_LOGIC;
+      EX_rs1, EX_rs2, EX_rd : in STD_LOGIC_VECTOR(4 downto 0);
+      EX_RegWrite, EX_MemToReg : in STD_LOGIC;
+      MEM_rd : in STD_LOGIC_VECTOR(4 downto 0);
+      MEM_RegWrite, MEM_MemToReg : in STD_LOGIC;
+      WB_rd : in STD_LOGIC_VECTOR(4 downto 0);
+      WB_RegWrite : in STD_LOGIC;
+      o_ForwardA, o_ForwardB : out STD_LOGIC_VECTOR(1 downto 0);
+      o_stall : out STD_LOGIC
+  );
   end component;
 
   component zero_appender
@@ -342,6 +353,9 @@ end component;
   signal s_ExceptionPC : std_logic_vector(31 downto 0);
   signal s_ExceptionCause : std_logic_vector(3 downto 0);
   signal w_Halt : std_logic;
+  signal s_HaltAccept, s_HaltPending, s_HaltDone : std_logic;
+  signal w_RegWriteRaw : std_logic;
+  signal e_RegWriteValid, m_RegWriteValid : std_logic;
   signal s_InstToDecode : std_logic_vector(31 downto 0); -- Send a NOP to IF/ID after a fault.
   signal d_RegWriteSafe : std_logic; -- Block register writes from the faulting instruction.
   signal d_MemWriteSafe : std_logic; -- Block memory writes from the faulting instruction.
@@ -385,14 +399,25 @@ end component;
   signal w_MemToReg : std_logic;
   signal w_AndLink : std_logic;
   signal s_DataHazardStall : std_logic;
+  signal s_Redirect : std_logic;
+  signal s_PCWrite : std_logic;
+  signal s_FDWrite : std_logic;
+  signal s_FDFlush : std_logic;
+  signal s_DEFlush : std_logic;
+  signal e_Rs1Addr, e_Rs2Addr : std_logic_vector(4 downto 0);
+  signal s_ForwardA, s_ForwardB : std_logic_vector(1 downto 0);
+  signal s_ForwardedA, s_ForwardedB : std_logic_vector(31 downto 0);
+  signal s_MEM_ForwardData : std_logic_vector(31 downto 0);
   signal s_ID_Uses_rs1 : std_logic;
   signal s_ID_Uses_rs2 : std_logic;
 
   signal MID_ALUMUX_OUT           : std_logic_vector(31 downto 0);
   signal MID_ADDSUB_OUT           : std_logic_vector(31 downto 0);
   signal MID_BOTMUX_OUT           : std_logic_vector(31 downto 0);
+  -- Bypassed values
   signal MID_REG_A_OUT            : std_logic_vector(31 downto 0);
   signal MID_REG_B_OUT            : std_logic_vector(31 downto 0);
+  
   signal MID_REGMUX_OUT           : std_logic_vector(31 downto 0);
   signal MID_MEM_OUT              : std_logic_vector(31 downto 0);
   signal MID_PC_NEXT              : std_logic_vector(31 downto 0);
@@ -444,27 +469,56 @@ begin
       d_Inst(6 downto 0) = "1100011"     -- Branches
       else '0';
 
-  DATA_HAZARD_UNIT: Data_Hazard_Detect
+    DATA_HAZARD_UNIT: Data_Hazard_Detect
     port map(
         ID_rs1       => d_Inst(19 downto 15),
         ID_rs2       => d_Inst(24 downto 20),
         ID_Uses_rs1  => s_ID_Uses_rs1,
         ID_Uses_rs2  => s_ID_Uses_rs2,
+
+        EX_rs1       => e_Rs1Addr,
+        EX_rs2       => e_Rs2Addr,
         EX_rd        => e_Rd,
-        EX_RegWrite  => e_RegWrite,
+        EX_RegWrite  => e_RegWriteValid,
+        EX_MemToReg  => e_MemToReg,
+
         MEM_rd       => m_Rd,
-        MEM_RegWrite => m_RegWrite,
+        MEM_RegWrite => m_RegWriteValid,
+        MEM_MemToReg => m_MemToReg,
+
         WB_rd        => s_RegWrAddr,
         WB_RegWrite  => s_RegWr,
+
+        o_ForwardA   => s_ForwardA,
+        o_ForwardB   => s_ForwardB,
         o_stall      => s_DataHazardStall
     );
 
   s_Ovfl <= '0'; -- RISC-V does not have hardware overflow detection.
 
-  -- Provisional hookup for the current no-stall pipeline
-  -- Update acceptance and occupancy tracking during HDU integration
-  s_ExceptionAccept <= not (MID_PC_MUX_SEL or e_Halt or m_Halt or w_Halt);
+  -- Older redirects take priority over decode exceptions and WFI.
+  s_Redirect <= MID_PC_MUX_SEL and e_InstructionValid and not s_HaltDone;
+  s_HaltAccept <= d_Halt and d_InstructionValid and not
+                  (s_Redirect or s_DataHazardStall or s_ExceptionBlock or s_HaltPending or iRST);
+  s_PCWrite <= s_Redirect or not (s_ExceptionBlock or s_DataHazardStall or s_HaltAccept or s_HaltPending);
+  s_FDWrite <= s_Redirect or s_ExceptionBlock or s_HaltAccept or s_HaltPending or not s_DataHazardStall;
+  s_FDFlush <= s_Redirect or s_ExceptionBlock or s_HaltAccept or s_HaltPending;
+  -- WFI itself enters EX on acceptance; only younger instructions are flushed.
+  s_DEFlush <= s_Redirect or s_ExceptionBlock or s_DataHazardStall or s_HaltPending or not d_InstructionValid;
+
+  s_ExceptionAccept <= not (s_Redirect or s_DataHazardStall or s_HaltPending or iRST);
   s_DrainComplete <= not (e_InstructionValid or m_InstructionValid or w_InstructionValid);
+
+  s_HaltPendingD <= s_HaltPending or s_HaltAccept;
+  s_HaltDoneD <= s_HaltDone or (s_HaltPending and w_InstructionValid and w_Halt);
+  HALT_PENDING_REG: reg
+    generic map(N => 1, RESET_VALUE => 0)
+    port map(i_CLK => iCLK, i_RST => iRST, i_WE => '1',
+             i_D => (0 => s_HaltPendingD), o_Q(0) => s_HaltPending);
+  HALT_DONE_REG: reg
+    generic map(N => 1, RESET_VALUE => 0)
+    port map(i_CLK => iCLK, i_RST => iRST, i_WE => '1',
+             i_D => (0 => s_HaltDoneD), o_Q(0) => s_HaltDone);
 
   EXCEPTION_UNIT: entity work.ExceptionUnit
     port map(i_CLK => iCLK, i_RST => iRST,
@@ -479,34 +533,38 @@ begin
              o_ExceptionPC => s_ExceptionPC,
              o_ExceptionCause => s_ExceptionCause);
 
-  s_Halt <= w_Halt or s_ExceptionDone;
+  s_Halt <= s_HaltDone or s_ExceptionDone;
 
   -- Send NOPs to IF/ID so younger instructions cannot run.
   s_InstToDecode <= x"00000013" when s_ExceptionBlock = '1' else s_Inst;
 
   -- Disable the faulting instruction's side effects in ID/EX.
-  d_RegWriteSafe <= d_RegWrite and not s_ExceptionBlock; -- Prevent a register write after a fault.
-  d_MemWriteSafe <= d_MemWrite and not s_ExceptionBlock; -- Prevent a store after a fault.
-  d_BranchSafe   <= MID_CONTROL_BRANCH and not s_ExceptionBlock; -- Prevent a branch after a fault.
-  d_JumpSafe     <= MID_CONTROL_JUMP and not s_ExceptionBlock; -- Prevent a jump after a fault.
-  d_HaltSafe     <= d_Halt and not s_ExceptionBlock; -- Keep WFI halt disabled on a fault.
+  d_RegWriteSafe <= d_RegWrite and d_InstructionValid and not (s_ExceptionBlock or s_HaltPending or s_HaltAccept); -- Prevent a register write after a fault.
+  d_MemWriteSafe <= d_MemWrite and d_InstructionValid and not (s_ExceptionBlock or s_HaltPending or s_HaltAccept); -- Prevent a store after a fault.
+  d_BranchSafe   <= MID_CONTROL_BRANCH and d_InstructionValid and not (s_ExceptionBlock or s_HaltPending or s_HaltAccept); -- Prevent a branch after a fault.
+  d_JumpSafe     <= MID_CONTROL_JUMP and d_InstructionValid and not (s_ExceptionBlock or s_HaltPending or s_HaltAccept); -- Prevent a jump after a fault.
+  d_HaltSafe     <= s_HaltAccept; -- Keep WFI halt disabled on a fault.
 
-  -- Track occupancy for the current no-stall pipeline
-  process(iCLK, iRST)
-  begin
-      if iRST = '1' then
-          d_InstructionValid <= '0';
-          e_InstructionValid <= '0';
-          m_InstructionValid <= '0';
-          w_InstructionValid <= '0';
-
-      elsif rising_edge(iCLK) then
-          d_InstructionValid <= not s_ExceptionBlock;
-          e_InstructionValid <= d_InstructionValid and not s_ExceptionBlock;
-          m_InstructionValid <= e_InstructionValid;
-          w_InstructionValid <= m_InstructionValid;
-      end if;
-  end process;
+  -- Track occupancy using the same hold and flush controls as the pipeline.
+  s_FDValidD <= not s_FDFlush;
+  s_FDValidWE <= s_FDFlush or s_FDWrite;
+  s_DEValidD <= d_InstructionValid and not s_DEFlush;
+  FD_VALID_REG: reg
+    generic map(N => 1, RESET_VALUE => 0)
+    port map(i_CLK => iCLK, i_RST => iRST, i_WE => s_FDValidWE,
+             i_D => (0 => s_FDValidD), o_Q(0) => d_InstructionValid);
+  DE_VALID_REG: reg
+    generic map(N => 1, RESET_VALUE => 0)
+    port map(i_CLK => iCLK, i_RST => iRST, i_WE => '1',
+             i_D => (0 => s_DEValidD), o_Q(0) => e_InstructionValid);
+  EM_VALID_REG: reg
+    generic map(N => 1, RESET_VALUE => 0)
+    port map(i_CLK => iCLK, i_RST => iRST, i_WE => '1',
+             i_D => (0 => e_InstructionValid), o_Q(0) => m_InstructionValid);
+  MW_VALID_REG: reg
+    generic map(N => 1, RESET_VALUE => 0)
+    port map(i_CLK => iCLK, i_RST => iRST, i_WE => '1',
+             i_D => (0 => m_InstructionValid), o_Q(0) => w_InstructionValid);
 
 
   -- TODO: This is required to be your final input to your instruction memory. This provides a feasible method to externally load the memory module which means that the synthesis tool must assume it knows nothing about the values stored in the instruction memory. If this is not included, much, if not all of the design is optimized out because the synthesis tool will believe the memory to be all zeros.
@@ -538,13 +596,13 @@ begin
   -- Feed NOPs into IF/ID while an exception blocks new instructions.
   FETCH_DECODE: F_D_REG
     port map(i_CLK => iCLK, i_RST => iRST,
-             i_WE => (not s_DataHazardStall) or s_ExceptionBlock, i_Flush => '0',
+             i_WE => s_FDWrite, i_Flush => s_FDFlush,
              i_PC => s_PC, i_PC4 => MID_PC_NEXT_4, i_Instruction => s_InstToDecode,
              o_PC => d_PC, o_PC4 => d_PC4, o_Instruction => d_Inst);
 
   -- Use protected controls so the faulting/younger instructions cannot commit.
   DECODE_EXECUTE: D_E_REG
-    port map(i_CLK => iCLK, i_RST => iRST, i_WE => '1', i_Flush => s_DataHazardStall,
+    port map(i_CLK => iCLK, i_RST => iRST, i_WE => '1', i_Flush => s_DEFlush,
              i_PC => d_PC, i_PC4 => d_PC4, i_RdAddress => d_Inst(11 downto 7),
              i_Rs1Value => MID_REG_A_OUT, i_Rs2Value => MID_REG_B_OUT,
              i_Immediate => MID_IMMEDIATE_FULL, i_ALUSrcA => MID_ALUSRCA,
@@ -565,10 +623,37 @@ begin
              o_RegWrite => e_RegWrite, o_MemToReg => e_MemToReg,
              o_AndLink => e_AndLink, o_Halt => e_Halt);
 
+  s_Rs1AddrD <= "00000" when s_DEFlush = '1' else d_Inst(19 downto 15);
+  s_Rs2AddrD <= "00000" when s_DEFlush = '1' else d_Inst(24 downto 20);
+  EX_RS1_ADDR_REG: reg
+    generic map(N => 5, RESET_VALUE => 0)
+    port map(i_CLK => iCLK, i_RST => iRST, i_WE => '1',
+             i_D => s_Rs1AddrD, o_Q => e_Rs1Addr);
+  EX_RS2_ADDR_REG: reg
+    generic map(N => 5, RESET_VALUE => 0)
+    port map(i_CLK => iCLK, i_RST => iRST, i_WE => '1',
+             i_D => s_Rs2AddrD, o_Q => e_Rs2Addr);
+
+  -- Match the existing AND_LINK_MUX writeback selection.
+  MEM_FORWARD_MUX: mux2t1_N
+    generic map(N => N)
+    port map(i_S => m_AndLink, i_D0 => m_PC4,
+             i_D1 => m_ALUResult, o_O => s_MEM_ForwardData);
+
+  with s_ForwardA select
+    s_ForwardedA <= s_MEM_ForwardData when "10",
+                    s_RegWrData when "01",
+                    e_Rs1 when others;
+
+  with s_ForwardB select
+    s_ForwardedB <= s_MEM_ForwardData when "10",
+                    s_RegWrData when "01",
+                    e_Rs2 when others;
+
   EXECUTE_MEMORY: E_M_REG
     port map(i_CLK => iCLK, i_RST => iRST, i_WE => '1', i_Flush => '0',
              i_PC4 => e_PC4, i_RdAddress => e_Rd,
-             i_ALUResult => MID_ADDSUB_OUT, i_StoreData => e_Rs2,
+             i_ALUResult => MID_ADDSUB_OUT, i_StoreData => s_ForwardedB,
              i_MemWrite => e_MemWrite, i_MemSize => e_MemSize,
              i_LoadUnsigned => e_LoadUnsigned, i_RegWrite => e_RegWrite,
              i_MemToReg => e_MemToReg, i_AndLink => e_AndLink, i_Halt => e_Halt,
@@ -586,7 +671,7 @@ begin
              i_AndLink => m_AndLink, i_Halt => m_Halt,
              o_PC4 => w_PC4, o_RdAddress => s_RegWrAddr,
              o_ALUResult => w_ALUResult, o_LoadData => w_LoadData,
-             o_RegWrite => s_RegWr, o_MemToReg => w_MemToReg,
+             o_RegWrite => w_RegWriteRaw, o_MemToReg => w_MemToReg,
              o_AndLink => w_AndLink, o_Halt => w_Halt);
 
   d_Halt <= '1' when d_Inst = x"10500073" else '0';
@@ -644,7 +729,6 @@ port MAP(i_opcode        => d_Inst(6 downto 0),
              o_R_VAL_A   => MID_REG_A_OUT,
              o_R_VAL_B   => MID_REG_B_OUT);
 
-
 pc_add_four: add_sub
     generic MAP(N => N)
     port MAP(i_A  => s_PC,
@@ -677,7 +761,7 @@ pc_add_four: add_sub
     generic MAP(N => N)
     port MAP(i_S  => e_AndLinkReg,
              i_D0 => e_PC,
-             i_D1 => e_Rs1,
+             i_D1 => s_ForwardedA,
              o_O  => MID_PC_BASE);
              
   pc_add_jump_reg: add_sub
@@ -690,7 +774,7 @@ pc_add_four: add_sub
 
   pc_mux: mux2t1_N
     generic MAP(N  => N)
-    port MAP(i_S   => MID_PC_MUX_SEL,
+    port MAP(i_S   => s_Redirect,
          i_D0      => MID_PC_NEXT_4,
          i_D1      => MID_PC_JUMP_REG(31 downto 1) & '0',
          o_O       => MID_PC_NEXT);
@@ -699,7 +783,7 @@ pc_add_four: add_sub
   generic MAP(N => N)
     port MAP(i_CLK => iCLK,
              i_RST => iRST,
-             i_WE => not (s_ExceptionBlock or s_DataHazardStall),
+             i_WE => s_PCWrite,
              i_D   => MID_PC_NEXT,
              o_Q   => s_PC);
 
@@ -717,12 +801,12 @@ pc_add_four: add_sub
 with e_ALUSrcA select
     MID_ALU_A_IN <= e_PC          when "01",
                     x"00000000"   when "10",
-                    e_Rs1         when others;
+                    s_ForwardedA  when others;
 
   ALU_SRC_B_MUX: mux2t1_N
     generic MAP(N => N) 
     port MAP(i_S  => e_ALUSrcB,
-             i_D0 => e_Rs2,
+             i_D0 => s_ForwardedB,
              i_D1 => e_Immediate,
              o_O  => MID_ALUMUX_OUT);
 
@@ -742,7 +826,10 @@ with e_ALUSrcA select
 
 
   s_RegWrData <= MID_REGMUX_OUT;
-  s_DMemWr <= m_MemWrite;
+  e_RegWriteValid <= e_RegWrite and e_InstructionValid;
+  m_RegWriteValid <= m_RegWrite and m_InstructionValid;
+  s_RegWr <= w_RegWriteRaw and w_InstructionValid and not iRST;
+  s_DMemWr <= m_MemWrite and m_InstructionValid and not iRST;
   s_DMemAddr <= m_ALUResult;
   s_DMemData <= MID_STORE_DATA;
   oALUOut <= MID_ADDSUB_OUT;

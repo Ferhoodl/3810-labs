@@ -167,6 +167,12 @@ architecture structure of reg_file is
   signal MID_REG_31_OUT             : std_logic_vector(31 downto 0);
 
 
+  -- Register file write-through bypass signals
+  signal MID_READ_A_OUT : std_logic_vector(31 downto 0);
+  signal MID_READ_B_OUT : std_logic_vector(31 downto 0);
+  signal s_BypassA : std_logic;
+  signal s_BypassB : std_logic;
+
 begin
 
   decoder : decoder_5t32
@@ -274,7 +280,7 @@ begin
              i_D29 => MID_REG_29_OUT,
              i_D30 => MID_REG_30_OUT,
              i_D31 => MID_REG_31_OUT,
-             o_O   => o_R_VAL_A);
+             o_O   => MID_READ_A_OUT);
 
 
   mux_32t1_32_B: mux32t1_32
@@ -311,5 +317,28 @@ begin
              i_D29 => MID_REG_29_OUT,
              i_D30 => MID_REG_30_OUT,
              i_D31 => MID_REG_31_OUT,
-             o_O   => o_R_VAL_B);
+             o_O   => MID_READ_B_OUT);
+
+  -- Bypass writeback data when reading the register being written.
+  s_BypassA <= '1' when i_W_EN = '1' and i_RST = '0' and
+                       i_W_ADDR /= "00000" and i_W_ADDR = i_R_ADDR_A
+               else '0';
+
+  s_BypassB <= '1' when i_W_EN = '1' and i_RST = '0' and
+                       i_W_ADDR /= "00000" and i_W_ADDR = i_R_ADDR_B
+               else '0';
+
+  BYPASS_A: mux2t1_N
+    generic map(N => N)
+    port map(i_S => s_BypassA,
+             i_D0 => MID_READ_A_OUT,
+             i_D1 => i_W_VAL,
+             o_O => o_R_VAL_A);
+
+  BYPASS_B: mux2t1_N
+    generic map(N => N)
+    port map(i_S => s_BypassB,
+             i_D0 => MID_READ_B_OUT,
+             i_D1 => i_W_VAL,
+             o_O => o_R_VAL_B);
   end structure;

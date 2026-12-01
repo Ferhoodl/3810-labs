@@ -16,6 +16,14 @@ end ExceptionUnit;
 
 architecture behavioral of ExceptionUnit is
 
+    component reg
+        generic(N : integer := 32;
+                RESET_VALUE : integer := 0);
+        port(i_CLK, i_RST, i_WE : in std_logic;
+             i_D : in std_logic_vector(N-1 downto 0);
+             o_Q : out std_logic_vector(N-1 downto 0));
+    end component;
+
 
     -- Exception cause codes
     constant CAUSE_ILLEGAL : std_logic_vector(3 downto 0) := "0010";
@@ -25,6 +33,12 @@ architecture behavioral of ExceptionUnit is
     -- Detection and control signals
     signal s_Ecall, s_Ebreak, s_Illegal : std_logic;
     signal s_Request, s_Accepted, s_Pending, s_Done : std_logic;
+
+    signal s_Opcode, s_Funct7 : std_logic_vector(6 downto 0);
+    signal s_Funct3 : std_logic_vector(2 downto 0);
+    signal s_JalrIllegal, s_BranchIllegal, s_LoadIllegal : std_logic;
+    signal s_StoreIllegal, s_ImmIllegal, s_RegIllegal, s_SystemIllegal : std_logic;
+    signal s_PendingQ, s_DoneQ : std_logic_vector(0 downto 0);
 
     -- Exception information
     signal s_PC : std_logic_vector(31 downto 0);
@@ -37,83 +51,55 @@ begin
     s_Ebreak <= '1' when i_Instruction = x"00100073" else '0';
 
     -- Illegal instruction detection
-    process(i_Instruction)
-    begin
-        s_Illegal <= '0';
+    s_Opcode <= i_Instruction(6 downto 0);
+    s_Funct3 <= i_Instruction(14 downto 12);
+    s_Funct7 <= i_Instruction(31 downto 25);
 
-        case i_Instruction(6 downto 0) is
+    -- JALR
+    s_JalrIllegal <= '0' when s_Funct3 = "000" else '1';
 
-            -- LUI, AUIPC, JAL
-            when "0110111" | "0010111" | "1101111" =>
-                null;
+    -- Branch instructions
+    with s_Funct3 select
+        s_BranchIllegal <= '0' when "000" | "001" | "100" | "101" | "110" | "111",
+                           '1' when others;
 
-            -- JALR
-            when "1100111" =>
-                if not (i_Instruction(14 downto 12) = "000") then
-                    s_Illegal <= '1';
-                end if;
+    -- Load instructions
+    with s_Funct3 select
+        s_LoadIllegal <= '0' when "000" | "001" | "010" | "100" | "101",
+                         '1' when others;
 
-            -- Branch instructions
-            when "1100011" =>
-                case i_Instruction(14 downto 12) is
-                    when "000" | "001" | "100" | "101" | "110" | "111" => null;
-                    when others => s_Illegal <= '1';
-                end case;
+    -- Store instructions
+    with s_Funct3 select
+        s_StoreIllegal <= '0' when "000" | "001" | "010",
+                          '1' when others;
 
-            -- Load instructions
-            when "0000011" =>
-                case i_Instruction(14 downto 12) is
-                    when "000" | "001" | "010" | "100" | "101" => null;
-                    when others => s_Illegal <= '1';
-                end case;
+    -- Immediate ALU instructions (SLLI, SRLI and SRAI)
+    s_ImmIllegal <= '1' when
+        (s_Funct3 = "001" and s_Funct7 /= "0000000") or
+        (s_Funct3 = "101" and s_Funct7 /= "0000000" and s_Funct7 /= "0100000")
+        else '0';
 
-            -- Store instructions
-            when "0100011" =>
-                case i_Instruction(14 downto 12) is
-                    when "000" | "001" | "010" => null;
-                    when others => s_Illegal <= '1';
-                end case;
+    -- Register ALU instructions
+    s_RegIllegal <= '0' when s_Funct7 = "0000000" or
+        ((s_Funct3 = "000" or s_Funct3 = "101") and s_Funct7 = "0100000")
+        else '1';
 
-            -- Immediate ALU instructions
-            when "0010011" =>
-                case i_Instruction(14 downto 12) is
+    -- SYSTEM instructions
+    s_SystemIllegal <= '0' when i_Instruction = x"00000073" or
+        i_Instruction = x"00100073" or i_Instruction = x"10500073"
+        else '1';
 
-                    -- SLLI
-                    when "001" =>
-                        if not (i_Instruction(31 downto 25) = "0000000") then
-                            s_Illegal <= '1';
-                        end if;
-
-                    -- SRLI and SRAI
-                    when "101" =>
-                        if not (i_Instruction(31 downto 25) = "0000000" or i_Instruction(31 downto 25) = "0100000") then
-                            s_Illegal <= '1';
-                        end if;
-
-                    when others => null;
-                end case;
-
-            -- Register ALU instructions
-            when "0110011" =>
-                if i_Instruction(14 downto 12) = "000" or i_Instruction(14 downto 12) = "101" then
-                    if not (i_Instruction(31 downto 25) = "0000000" or i_Instruction(31 downto 25) = "0100000") then
-                        s_Illegal <= '1';
-                    end if;
-                elsif not (i_Instruction(31 downto 25) = "0000000") then
-                    s_Illegal <= '1';
-                end if;
-
-            -- SYSTEM instructions
-            when "1110011" =>
-                if not (i_Instruction = x"00000073" or i_Instruction = x"00100073" or i_Instruction = x"10500073") then
-                    s_Illegal <= '1';
-                end if;
-
-            -- Unsupported opcode
-            when others => s_Illegal <= '1';
-
-        end case;
-    end process;
+    -- Select illegal instruction result by opcode
+    with s_Opcode select
+        s_Illegal <= '0'             when "0110111" | "0010111" | "1101111", -- LUI, AUIPC, JAL
+                     s_JalrIllegal   when "1100111",
+                     s_BranchIllegal when "1100011",
+                     s_LoadIllegal   when "0000011",
+                     s_StoreIllegal  when "0100011",
+                     s_ImmIllegal    when "0010011",
+                     s_RegIllegal    when "0110011",
+                     s_SystemIllegal when "1110011",
+                     '1'             when others;
 
     -- Select exception cause
     s_DetectedCause <= CAUSE_ECALL when s_Ecall = '1' else
@@ -126,30 +112,32 @@ begin
     s_Accepted <= s_Request and i_Accept;
 
     -- Exception state registers
-    process(i_CLK, i_RST)
-    begin
-        if i_RST = '1' then
-            s_Pending <= '0';
-            s_Done <= '0';
-            s_PC <= (others => '0');
-            s_Cause <= (others => '0');
+    -- Capture the first accepted exception
+    EXCEPTION_PENDING_REG: reg
+        generic map(N => 1, RESET_VALUE => 0)
+        port map(i_CLK => i_CLK, i_RST => i_RST, i_WE => s_Accepted,
+                 i_D => "1", o_Q => s_PendingQ);
 
-        elsif rising_edge(i_CLK) then
+    s_Pending <= s_PendingQ(0);
 
-            -- Capture the first accepted exception
-            if s_Accepted = '1' then
-                s_Pending <= '1';
-                s_PC <= i_PC;
-                s_Cause <= s_DetectedCause;
-            end if;
+    EXCEPTION_PC_REG: reg
+        generic map(N => 32, RESET_VALUE => 0)
+        port map(i_CLK => i_CLK, i_RST => i_RST, i_WE => s_Accepted,
+                 i_D => i_PC, o_Q => s_PC);
 
-            -- Wait for older instructions to finish
-            if s_Pending = '1' and i_DrainComplete = '1' then
-                s_Done <= '1';
-            end if;
+    EXCEPTION_CAUSE_REG: reg
+        generic map(N => 4, RESET_VALUE => 0)
+        port map(i_CLK => i_CLK, i_RST => i_RST, i_WE => s_Accepted,
+                 i_D => s_DetectedCause, o_Q => s_Cause);
 
-        end if;
-    end process;
+    -- Wait for older instructions to finish
+    EXCEPTION_DONE_REG: reg
+        generic map(N => 1, RESET_VALUE => 0)
+        port map(i_CLK => i_CLK, i_RST => i_RST,
+                 i_WE => s_Pending and i_DrainComplete,
+                 i_D => "1", o_Q => s_DoneQ);
+
+    s_Done <= s_DoneQ(0);
 
     -- Exception outputs
     o_ExceptionRequest <= s_Request;
