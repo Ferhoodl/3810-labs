@@ -26,8 +26,8 @@ begin
   s_D <= i_PC & i_PC4 & i_Instruction;
 
   -- Mux to handle flush: on flush, replace instruction with NOP (x"00000013")
-  s_D_flush <= i_PC & i_PC4 & i_Instruction when i_Flush = '0' else
-               (others => '0') & (others => '0') & x"00000013";
+  s_D_flush <= s_D when i_Flush = '0' else
+               (95 downto 32 => '0') & x"00000013";
 
   GEN_FF: for i in s_D'range generate
     FF: dffg port map(i_CLK => i_CLK, i_RST => i_RST, i_WE => i_WE or i_Flush,

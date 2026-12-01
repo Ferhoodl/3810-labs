@@ -53,16 +53,17 @@ architecture structure of D_E_REG is
     port(i_CLK, i_RST, i_WE, i_D : in std_logic;
          o_Q : out std_logic);
   end component;
-  signal s_D, s_Q : std_logic_vector(185 downto 0);
+  signal s_D, s_D_flush, s_Q : std_logic_vector(185 downto 0);
 begin
   s_D <= i_Funct3 & i_Branch & i_Jump & i_AndLinkReg &
          i_PC & i_PC4 & i_RdAddress & i_Rs1Value & i_Rs2Value & i_Immediate &
          i_ALUSrcA & i_ALUSrcB & i_ALUControl & i_MemWrite & i_MemSize &
          i_LoadUnsigned & i_RegWrite & i_MemToReg & i_AndLink & i_Halt;
+  s_D_flush <= s_D when i_Flush = '0' else (others => '0');
 
   GEN_FF: for i in s_D'range generate
     FF: dffg port map(i_CLK => i_CLK, i_RST => i_RST, i_WE => i_WE or i_Flush,
-                      i_D => s_D(i) when i_Flush = '0' else '0', o_Q => s_Q(i));
+                      i_D => s_D_flush(i), o_Q => s_Q(i));
   end generate;
 
   o_Funct3       <= s_Q(185 downto 183);

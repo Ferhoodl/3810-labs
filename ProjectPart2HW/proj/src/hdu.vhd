@@ -19,11 +19,11 @@ use IEEE.std_logic_1164.all;
 
 entity control_hazard_unit is
   port(
-    i_Branch      : in  std_logic; -- e_Branch
-    i_Jump        : in  std_logic; -- e_Jump
+    i_Branch      : in  std_logic; -- branch
+    i_Jump        : in  std_logic; -- jump
     i_BranchTaken : in  std_logic; -- MID_BRANCH_TAKEN
-    o_Flush_FD    : out std_logic; -- Flush IF/ID (kills instruction in IF)
-    o_Flush_DE    : out std_logic  -- Flush ID/EX (kills instruction in ID)
+    o_Flush_FD    : out std_logic; -- Flush fetch/decode (kills instruction in fetch)
+    o_Flush_DE    : out std_logic  -- Flush decode/execute (kills instruction in decode)
   );
 end control_hazard_unit;
 
