@@ -335,19 +335,13 @@ end component;
   signal d_RegWrite : std_logic;
   signal d_MemWrite : std_logic;
   signal d_Halt : std_logic;
-  -- Phase A exception status and protected control signals.
-  signal d_Ebreak           : std_logic; -- High when Decode contains EBREAK.
-  signal d_Illegal : std_logic; -- High for an unsupported instruction encoding.
-  signal d_ExceptionValid : std_logic; -- Only report faults from valid instructions.
-  signal d_InstructionValid : std_logic := '0'; -- Ignore the empty Decode stage during reset.
-  signal s_ExceptionBlock   : std_logic; -- Stop new work when an exception is detected.
-  signal s_ExceptionPending : std_logic := '0'; -- Remember a fault while older work finishes.
-  signal s_ExceptionDone    : std_logic := '0'; -- Mark that the exception has reached completion.
-  signal s_ExceptionPC    : std_logic_vector(31 downto 0); -- Save the address of the faulting instruction.
-  signal s_ExceptionCause : std_logic_vector(3 downto 0); -- Save the breakpoint or illegal-instruction code.
-  signal e_ExceptionValid : std_logic; -- Track the exception through EX.
-  signal m_ExceptionValid : std_logic; -- Track the exception through MEM.
-  signal w_ExceptionValid : std_logic; -- Track the exception through WB.
+  -- Exception unit interface and pipeline occupancy
+  signal d_InstructionValid, e_InstructionValid, m_InstructionValid, w_InstructionValid : std_logic;
+  signal s_ExceptionRequest, s_ExceptionAccept, s_DrainComplete : std_logic;
+  signal s_ExceptionBlock, s_ExceptionPending, s_ExceptionDone : std_logic;
+  signal s_ExceptionPC : std_logic_vector(31 downto 0);
+  signal s_ExceptionCause : std_logic_vector(3 downto 0);
+  signal w_Halt : std_logic;
   signal s_InstToDecode : std_logic_vector(31 downto 0); -- Send a NOP to IF/ID after a fault.
   signal d_RegWriteSafe : std_logic; -- Block register writes from the faulting instruction.
   signal d_MemWriteSafe : std_logic; -- Block memory writes from the faulting instruction.
@@ -466,87 +460,26 @@ begin
     );
 
   s_Ovfl <= '0'; -- RISC-V does not have hardware overflow detection.
-  -- Detect EBREAK in Decode so the processor can stop on a breakpoint.
-  d_Ebreak <= '1' when d_Inst = x"00100073" else '0';
 
-  -- Check supported instruction encodings before executing them.
-  -- This is our supported subset, not a complete RV32I legality check.
-  process(d_Inst)
-  begin
-      d_Illegal <= '0';
+  -- Provisional hookup for the current no-stall pipeline
+  -- Update acceptance and occupancy tracking during HDU integration
+  s_ExceptionAccept <= not (MID_PC_MUX_SEL or e_Halt or m_Halt or w_Halt);
+  s_DrainComplete <= not (e_InstructionValid or m_InstructionValid or w_InstructionValid);
 
-      -- Decode the opcode, then check the function bits when needed.
-      case d_Inst(6 downto 0) is
-          when "0110111" | "0010111" | "1101111" =>
-              null; -- LUI, AUIPC, JAL
+  EXCEPTION_UNIT: entity work.ExceptionUnit
+    port map(i_CLK => iCLK, i_RST => iRST,
+             i_Instruction => d_Inst, i_PC => d_PC,
+             i_Valid => d_InstructionValid,
+             i_Accept => s_ExceptionAccept,
+             i_DrainComplete => s_DrainComplete,
+             o_ExceptionRequest => s_ExceptionRequest,
+             o_ExceptionBlock => s_ExceptionBlock,
+             o_ExceptionPending => s_ExceptionPending,
+             o_ExceptionDone => s_ExceptionDone,
+             o_ExceptionPC => s_ExceptionPC,
+             o_ExceptionCause => s_ExceptionCause);
 
-          when "1100111" => -- JALR needs funct3 = 000.
-              if d_Inst(14 downto 12) /= "000" then
-                  d_Illegal <= '1';
-              end if;
-
-          when "1100011" => -- Reject unused branch funct3 values.
-              case d_Inst(14 downto 12) is
-                  when "000" | "001" | "100" | "101" | "110" | "111" => null;
-                  when others => d_Illegal <= '1';
-              end case;
-
-          when "0000011" => -- Accept supported load sizes and signs.
-              case d_Inst(14 downto 12) is
-                  when "000" | "001" | "010" | "100" | "101" => null;
-                  when others => d_Illegal <= '1';
-              end case;
-
-          when "0100011" => -- Accept byte, halfword, or word stores.
-              case d_Inst(14 downto 12) is
-                  when "000" | "001" | "010" => null;
-                  when others => d_Illegal <= '1';
-              end case;
-
-          when "0010011" => -- Reject invalid shift-immediate formats.
-              case d_Inst(14 downto 12) is
-                  when "001" => -- SLLI
-                      if d_Inst(31 downto 25) /= "0000000" then
-                          d_Illegal <= '1';
-                      end if;
-                  when "101" => -- SRLI / SRAI
-                      if d_Inst(31 downto 25) /= "0000000" and
-                         d_Inst(31 downto 25) /= "0100000" then
-                          d_Illegal <= '1';
-                      end if;
-                  when others => null;
-              end case;
-
-          when "0110011" => -- Check the funct7 bits for ALU operations.
-              if d_Inst(14 downto 12) = "000" or
-                 d_Inst(14 downto 12) = "101" then
-                  if d_Inst(31 downto 25) /= "0000000" and
-                     d_Inst(31 downto 25) /= "0100000" then
-                      d_Illegal <= '1';
-                  end if;
-              elsif d_Inst(31 downto 25) /= "0000000" then
-                  d_Illegal <= '1';
-              end if;
-
-          when "1110011" => -- Keep existing ECALL, EBREAK, and WFI behavior.
-              if d_Inst /= x"00000073" and -- ECALL
-                 d_Inst /= x"00100073" and -- EBREAK
-                 d_Inst /= x"10500073" then -- WFI
-                  d_Illegal <= '1';
-              end if;
-
-          when others =>
-              d_Illegal <= '1'; -- Unsupported opcode: report cause 2.
-      end case;
-  end process;
-
-  -- Ignore invalid startup contents until IF/ID holds a real instruction.
-  d_ExceptionValid <= (d_Ebreak or d_Illegal) and d_InstructionValid;
-
-
-
-  -- Stop fetching new work once a fault is seen.
-  s_ExceptionBlock <= d_ExceptionValid or s_ExceptionPending;
+  s_Halt <= w_Halt or s_ExceptionDone;
 
   -- Send NOPs to IF/ID so younger instructions cannot run.
   s_InstToDecode <= x"00000013" when s_ExceptionBlock = '1' else s_Inst;
@@ -558,46 +491,20 @@ begin
   d_JumpSafe     <= MID_CONTROL_JUMP and not s_ExceptionBlock; -- Prevent a jump after a fault.
   d_HaltSafe     <= d_Halt and not s_ExceptionBlock; -- Keep WFI halt disabled on a fault.
 
-
-  -- Save the fault and let older instructions finish in the pipeline.
+  -- Track occupancy for the current no-stall pipeline
   process(iCLK, iRST)
   begin
       if iRST = '1' then
-          -- Clear exception state so reset never looks like a fault.
           d_InstructionValid <= '0';
-          s_ExceptionPending <= '0';
-          s_ExceptionDone <= '0';
-          s_ExceptionPC <= (others => '0');
-          s_ExceptionCause <= (others => '0');
-
-          e_ExceptionValid <= '0';
-          m_ExceptionValid <= '0';
-          w_ExceptionValid <= '0';
+          e_InstructionValid <= '0';
+          m_InstructionValid <= '0';
+          w_InstructionValid <= '0';
 
       elsif rising_edge(iCLK) then
-          -- IF/ID holds a fetched instruction after the first clock.
-          d_InstructionValid <= '1';
-          -- Follow the exception across EX, MEM, and WB cycles.
-          e_ExceptionValid <= d_ExceptionValid and not s_ExceptionPending;
-          m_ExceptionValid <= e_ExceptionValid;
-          w_ExceptionValid <= m_ExceptionValid;
-
-          -- Capture only the first exception until reset.
-          if d_ExceptionValid = '1' and s_ExceptionPending = '0' then
-              s_ExceptionPending <= '1';
-              s_ExceptionPC <= d_PC; -- Record the address of the fault.
-
-              if d_Ebreak = '1' then
-                  s_ExceptionCause <= "0011"; -- EBREAK uses cause 3.
-              else
-                  s_ExceptionCause <= "0010"; -- Unsupported/illegal uses cause 2.
-              end if;
-          end if;
-
-          -- Mark completion once the exception reaches the WB timing slot.
-          if w_ExceptionValid = '1' then
-              s_ExceptionDone <= '1';
-          end if;
+          d_InstructionValid <= not s_ExceptionBlock;
+          e_InstructionValid <= d_InstructionValid and not s_ExceptionBlock;
+          m_InstructionValid <= e_InstructionValid;
+          w_InstructionValid <= m_InstructionValid;
       end if;
   end process;
 
@@ -680,7 +587,7 @@ begin
              o_PC4 => w_PC4, o_RdAddress => s_RegWrAddr,
              o_ALUResult => w_ALUResult, o_LoadData => w_LoadData,
              o_RegWrite => s_RegWr, o_MemToReg => w_MemToReg,
-             o_AndLink => w_AndLink, o_Halt => s_Halt);
+             o_AndLink => w_AndLink, o_Halt => w_Halt);
 
   d_Halt <= '1' when d_Inst = x"10500073" else '0';
 
