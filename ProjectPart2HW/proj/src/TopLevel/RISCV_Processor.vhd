@@ -169,6 +169,24 @@ end component;
          o_O          : out std_logic_vector(N-1 downto 0));
   end component;
 
+  component Data_Hazard_Detect is
+    port(
+        ID_rs1       : in std_logic_vector(4 downto 0);
+        ID_rs2       : in std_logic_vector(4 downto 0);
+        ID_Uses_rs1  : in std_logic;
+        ID_Uses_rs2  : in std_logic;
+
+        EX_rd        : in std_logic_vector(4 downto 0);
+        EX_RegWrite  : in std_logic;
+        MEM_rd       : in std_logic_vector(4 downto 0);
+        MEM_RegWrite : in std_logic;
+        WB_rd        : in std_logic_vector(4 downto 0);
+        WB_RegWrite  : in std_logic;
+
+        o_stall      : out std_logic
+    );
+  end component;
+
   component zero_appender
       port(Z_APP_IN     : in std_logic_vector(19 downto 0);
            Z_APP_OUT    : out std_logic_vector(31 downto 0));
@@ -372,6 +390,9 @@ end component;
   signal w_LoadData : std_logic_vector(31 downto 0);
   signal w_MemToReg : std_logic;
   signal w_AndLink : std_logic;
+  signal s_DataHazardStall : std_logic;
+  signal s_ID_Uses_rs1 : std_logic;
+  signal s_ID_Uses_rs2 : std_logic;
 
   signal MID_ALUMUX_OUT           : std_logic_vector(31 downto 0);
   signal MID_ADDSUB_OUT           : std_logic_vector(31 downto 0);
@@ -412,6 +433,38 @@ end component;
 
 
 begin
+  -- Is the intr in Decode using rs1?
+  s_ID_Uses_rs1 <= '1' when
+      d_Inst(6 downto 0) = "0110011" or  -- R-type
+      d_Inst(6 downto 0) = "0010011" or  -- I-type ALU
+      d_Inst(6 downto 0) = "0000011" or  -- Loads
+      d_Inst(6 downto 0) = "0100011" or  -- Stores
+      d_Inst(6 downto 0) = "1100011" or  -- Branches
+      d_Inst(6 downto 0) = "1100111"     -- JALR
+      else '0';
+
+  -- Is the intr in Decode using rs2?
+  s_ID_Uses_rs2 <= '1' when
+      d_Inst(6 downto 0) = "0110011" or  -- R-type
+      d_Inst(6 downto 0) = "0100011" or  -- Stores
+      d_Inst(6 downto 0) = "1100011"     -- Branches
+      else '0';
+
+  DATA_HAZARD_UNIT: Data_Hazard_Detect
+    port map(
+        ID_rs1       => d_Inst(19 downto 15),
+        ID_rs2       => d_Inst(24 downto 20),
+        ID_Uses_rs1  => s_ID_Uses_rs1,
+        ID_Uses_rs2  => s_ID_Uses_rs2,
+        EX_rd        => e_Rd,
+        EX_RegWrite  => e_RegWrite,
+        MEM_rd       => m_Rd,
+        MEM_RegWrite => m_RegWrite,
+        WB_rd        => s_RegWrAddr,
+        WB_RegWrite  => s_RegWr,
+        o_stall      => s_DataHazardStall
+    );
+
   s_Ovfl <= '0'; -- RISC-V does not have hardware overflow detection.
   -- Detect EBREAK in Decode so the processor can stop on a breakpoint.
   d_Ebreak <= '1' when d_Inst = x"00100073" else '0';
@@ -577,13 +630,14 @@ begin
 
   -- Feed NOPs into IF/ID while an exception blocks new instructions.
   FETCH_DECODE: F_D_REG
-    port map(i_CLK => iCLK, i_RST => iRST, i_WE => '1', i_Flush => '0',
+    port map(i_CLK => iCLK, i_RST => iRST,
+             i_WE => (not s_DataHazardStall) or s_ExceptionBlock, i_Flush => '0',
              i_PC => s_PC, i_PC4 => MID_PC_NEXT_4, i_Instruction => s_InstToDecode,
              o_PC => d_PC, o_PC4 => d_PC4, o_Instruction => d_Inst);
 
   -- Use protected controls so the faulting/younger instructions cannot commit.
   DECODE_EXECUTE: D_E_REG
-    port map(i_CLK => iCLK, i_RST => iRST, i_WE => '1', i_Flush => '0',
+    port map(i_CLK => iCLK, i_RST => iRST, i_WE => '1', i_Flush => s_DataHazardStall,
              i_PC => d_PC, i_PC4 => d_PC4, i_RdAddress => d_Inst(11 downto 7),
              i_Rs1Value => MID_REG_A_OUT, i_Rs2Value => MID_REG_B_OUT,
              i_Immediate => MID_IMMEDIATE_FULL, i_ALUSrcA => MID_ALUSRCA,
@@ -734,12 +788,11 @@ pc_add_four: add_sub
          i_D1      => MID_PC_JUMP_REG(31 downto 1) & '0',
          o_O       => MID_PC_NEXT);
              
-  -- Hold the PC after a fault; older pipeline stages keep advancing.
   PC_REG: pc
   generic MAP(N => N)
     port MAP(i_CLK => iCLK,
              i_RST => iRST,
-             i_WE => not s_ExceptionBlock,
+             i_WE => not (s_ExceptionBlock or s_DataHazardStall),
              i_D   => MID_PC_NEXT,
              o_Q   => s_PC);
 
